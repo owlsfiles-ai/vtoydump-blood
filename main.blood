@@ -1,0 +1,1076 @@
+/// vtoydump-blood — clean-room Blood rewrite of ventoy/vtoydump (Linux).
+/// Original: https://github.com/ventoy/vtoydump (GPL-3.0-or-later, last
+/// upstream commit 2022-02-03). No upstream code was copied; only the
+/// public runtime-data layout (GUID, field offsets, sector units) is
+/// reproduced for interoperability with data Ventoy publishes to the OS.
+/// SPDX-License-Identifier: GPL-3.0-or-later
+///
+/// Sources: ACPI "VTOY" table, EFI variable VentoyOsParam, or an offline
+/// dump via --from-file. Blood 0.0.26 stdlib has no seek/pread, so the
+/// legacy-BIOS /dev/mem scan and the exFAT partition walk of the Rust
+/// edition are not available here; on UEFI/ACPI systems (the norm) this
+/// edition is complete. It is strictly read-only.
+namespace vtoydump_blood
+
+pub struct Param {
+    disk_guid: Vec<u8>, disk_size: u64, part_id: u64, part_type: u64,
+    img_path: str, img_size: u64, loc_addr: u64, loc_len: u64,
+    disk_signature: Vec<u8>,
+}
+pub struct Region { count: u64, start: u64, disk_start: u64 }
+pub struct Location {
+    ok: bool, error: str, image_sector_size: u64, disk_sector_size: u64,
+    regions: Vec<Region>, source: str,
+}
+pub struct ParamResult {
+    ok: bool, error: str, param: Param, bundled: Vec<u8>, kind: str,
+}
+
+// ---------- helpers ----------
+
+fn guid_byte(i: u64) -> u8 {
+    let g: Vec<u8> = [32, 32, 119, 119, 119, 46, 118, 101,
+                      110, 116, 111, 121, 46, 110, 101, 116]
+    g[i]
+}
+
+fn num_str(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+fn u16le(b: Vec<u8>, o: u64) -> u64 {
+    b[o].to_u64() + b[o + 1].to_u64() * 256
+}
+fn u32le(b: Vec<u8>, o: u64) -> u64 {
+    b[o].to_u64() + b[o + 1].to_u64() * 256
+        + b[o + 2].to_u64() * 65536 + b[o + 3].to_u64() * 16777216
+}
+fn u64le(b: Vec<u8>, o: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        v += b[o + 7 - i].to_u64()
+        if i < 7 { v *= 256 }
+        i += 1
+    }
+    v
+}
+
+fn slice_bytes(b: Vec<u8>, a: u64, z: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = a
+    loop {
+        if i >= z || i >= b.len() { break }
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+fn hex_bytes(b: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for x in b {
+        out.push(digits[x.to_u64() / 16..x.to_u64() / 16 + 1])
+        out.push(digits[x.to_u64() % 16..x.to_u64() % 16 + 1])
+    }
+    out
+}
+
+fn cps(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.chars() { out.push(c.to_u64()) }
+    out
+}
+
+fn append_cp(mut s: str, cp: u64) {
+    let bytes: Vec<u8> = []
+    if cp < 128 {
+        bytes.push(cp.to_u8())
+    } else if cp < 2048 {
+        bytes.push((192 + cp / 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        bytes.push((224 + cp / 4096).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else {
+        bytes.push((240 + cp / 262144).to_u8())
+        bytes.push((128 + (cp / 4096) % 64).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    }
+    let decoded = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed {} => ""
+    }
+    s.push(decoded)
+}
+
+/// Escape control/bidi/invisible chars so a hostile image path cannot
+/// spoof the terminal report.
+pub fn sanitize(s: str) -> str {
+    let out = ""
+    for cp in cps(s) {
+        let bad = cp < 32 || (cp >= 127 && cp <= 159)
+            || (cp >= 8234 && cp <= 8238) || (cp >= 8294 && cp <= 8297)
+            || cp == 8203 || cp == 8206 || cp == 8207 || cp == 65279
+        if bad {
+            out.push("\\u{")
+            let digits = "0123456789ABCDEF"
+            let v = cp
+            let hex = ""
+            if v == 0 { hex.push("0") }
+            loop {
+                if v == 0 { break }
+                let one = digits[v % 16..v % 16 + 1].clone()
+                one.push(hex)
+                hex = one
+                v = v / 16
+            }
+            out.push(hex)
+            out.push("}")
+        } else {
+            append_cp(mut out, cp)
+        }
+    }
+    out
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    for cp in cps(s) {
+        if cp == 34 { out.push("\\\"") }
+        else if cp == 92 { out.push("\\\\") }
+        else if cp == 10 { out.push("\\n") }
+        else if cp == 13 { out.push("\\r") }
+        else if cp == 9 { out.push("\\t") }
+        else if cp < 32 {
+            out.push("\\u00")
+            let digits = "0123456789abcdef"
+            out.push(digits[cp / 16..cp / 16 + 1])
+            out.push(digits[cp % 16..cp % 16 + 1])
+        } else {
+            append_cp(mut out, cp)
+        }
+    }
+    out
+}
+
+pub fn fs_name(part_type: u64) -> str {
+    if part_type == 0 { return "exfat" }
+    if part_type == 1 { return "ntfs" }
+    if part_type == 2 { return "ext" }
+    if part_type == 3 { return "xfs" }
+    if part_type == 4 { return "udf" }
+    if part_type == 5 { return "fat" }
+    let s = "unknown("
+    s.push(num_str(part_type))
+    s.push(")")
+    s
+}
+
+/// Disks ending in a digit take a 'p' separator (nvme0n1p1, mmcblk0p1,
+/// loop0p1); others don't (sda1). Upstream hard-coded nvme/mmc/nbd.
+pub fn partition_name(disk: str, part_id: u64) -> str {
+    let out = disk.clone()
+    if disk.len() > 0 {
+        let last = disk.byte(disk.len() - 1)
+        if last >= 48 && last <= 57 { out.push("p") }
+    }
+    out.push(num_str(part_id))
+    out
+}
+
+// ---------- parsing ----------
+
+fn empty_param() -> Param {
+    Param {
+        disk_guid: [], disk_size: 0, part_id: 0, part_type: 0,
+        img_path: "", img_size: 0, loc_addr: 0, loc_len: 0,
+        disk_signature: [],
+    }
+}
+
+fn bad_param(msg: str) -> ParamResult {
+    ParamResult { ok: false, error: msg.clone(), param: empty_param(), bundled: [], kind: "" }
+}
+
+/// Parse one 512-byte runtime-data block at offset `o` in `b`.
+pub fn parse_param_at(b: Vec<u8>, o: u64) -> ParamResult {
+    if b.len() < o + 512 {
+        let msg = "runtime data too short"
+        return bad_param(msg)
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        if b[o + i] != guid_byte(i) { return bad_param("bad Ventoy GUID") }
+        i += 1
+    }
+    let sum: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= 512 { break }
+        sum += b[o + j].to_u64()
+        j += 1
+    }
+    if sum % 256 != 0 { return bad_param("bad checksum") }
+    // image path: NUL-terminated UTF-8 in 384 bytes at offset 45
+    let path_bytes: Vec<u8> = []
+    let k: u64 = 0
+    loop {
+        if k >= 384 { break }
+        let c = b[o + 45 + k]
+        if c == 0 { break }
+        path_bytes.push(c)
+        k += 1
+    }
+    let img_path = try { std.text.from_utf8(path_bytes)? } catch {
+        std.Malformed {} => ""
+    }
+    let p = Param {
+        disk_guid: slice_bytes(b, o + 17, o + 33),
+        disk_size: u64le(b, o + 33),
+        part_id: u16le(b, o + 41),
+        part_type: u16le(b, o + 43),
+        img_path: img_path,
+        img_size: u64le(b, o + 429),
+        loc_addr: u64le(b, o + 437),
+        loc_len: u32le(b, o + 445),
+        disk_signature: slice_bytes(b, o + 481, o + 485),
+    }
+    ParamResult { ok: true, error: "", param: p, bundled: [], kind: "raw" }
+}
+
+/// Interpret a dump: ACPI VTOY table, raw block, EFI variable, or a
+/// memory dump containing the block at a 16-byte boundary.
+pub fn param_from_dump(b: Vec<u8>) -> ParamResult {
+    if b.len() >= 548 && b[0] == 86 && b[1] == 84 && b[2] == 79 && b[3] == 89 {
+        let r = parse_param_at(b, 36)
+        if r.ok {
+            r.kind = "acpi"
+            if r.param.loc_len > 0 && b.len() > 548 {
+                let end = 548 + r.param.loc_len
+                if end > b.len() { end = b.len() }
+                r.bundled = slice_bytes(b, 548, end)
+            }
+            return r
+        }
+        return r
+    }
+    let r = parse_param_at(b, 0)
+    if r.ok { return r }
+    if b.len() >= 516 {
+        let r2 = parse_param_at(b, 4)
+        if r2.ok {
+            r2.kind = "efivar"
+            return r2
+        }
+    }
+    let off: u64 = 0
+    let scan_len = if b.len() > 16777216 { 16777216 } else { b.len() }
+    loop {
+        if off + 512 > scan_len { break }
+        let r3 = parse_param_at(b, off)
+        if r3.ok {
+            r3.kind = "memdump"
+            return r3
+        }
+        off += 16
+    }
+    bad_param("no valid Ventoy runtime data in dump")
+}
+
+fn is_pow2(v: u64) -> bool {
+    if v == 0 { return false }
+    let x = v
+    loop {
+        if x == 1 { return true }
+        if x % 2 != 0 { return false }
+        x = x / 2
+    }
+}
+
+/// Parse an image-location block; region_count must fit the buffer
+/// (upstream trusted it and could read out of bounds), sector sizes must
+/// be sane powers of two (upstream divided by them unchecked).
+pub fn parse_location(b: Vec<u8>, source: str) -> Location {
+    let bad = Location {
+        ok: false, error: "", image_sector_size: 0, disk_sector_size: 0,
+        regions: [], source: source.clone(),
+    }
+    if b.len() < 28 {
+        bad.error = "image location too short"
+        return bad
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        if b[i] != guid_byte(i) {
+            bad.error = "image location: bad Ventoy GUID"
+            return bad
+        }
+        i += 1
+    }
+    let img_sec = u32le(b, 16)
+    let disk_sec = u32le(b, 20)
+    let count = u32le(b, 24)
+    if !is_pow2(img_sec) || img_sec < 128 || img_sec > 65536
+        || !is_pow2(disk_sec) || disk_sec < 128 || disk_sec > 65536
+        || img_sec < disk_sec || img_sec % disk_sec != 0 {
+        bad.error = "image location: implausible sector sizes"
+        return bad
+    }
+    if count == 0 || count > 1000000 {
+        bad.error = "image location: implausible region count"
+        return bad
+    }
+    if b.len() < 28 + 16 * count {
+        bad.error = "image location truncated for its region count"
+        return bad
+    }
+    let regions: Vec<Region> = []
+    let k: u64 = 0
+    loop {
+        if k >= count { break }
+        let o = 28 + 16 * k
+        regions.push(Region {
+            count: u32le(b, o), start: u32le(b, o + 4),
+            disk_start: u64le(b, o + 8),
+        })
+        k += 1
+    }
+    Location {
+        ok: true, error: "", image_sector_size: img_sec,
+        disk_sector_size: disk_sec, regions: regions, source: source.clone(),
+    }
+}
+
+pub fn param_warnings(p: Param) -> Vec<str> {
+    let w: Vec<str> = []
+    if p.part_id == 0 { w.push("partition id is 0 (Ventoy numbers from 1)") }
+    if p.disk_size == 0 { w.push("disk size is 0") }
+    if p.img_size == 0 { w.push("image size is 0") }
+    if p.img_path.is_empty() { w.push("image path is empty") }
+    if (p.loc_addr == 0) != (p.loc_len == 0) {
+        w.push("image-location address/length are inconsistent")
+    }
+    w
+}
+
+pub fn location_warnings(loc: Location, move img_size: u64) -> Vec<str> {
+    let w: Vec<str> = []
+    let expect: u64 = 0
+    let total: u64 = 0
+    let i: u64 = 0
+    for r in loc.regions {
+        if r.count == 0 { w.push("a region has zero length") }
+        if r.start != expect {
+            w.push("regions have a gap or overlap in image sectors")
+        }
+        expect = r.start + r.count
+        total += r.count * loc.image_sector_size
+        i += 1
+    }
+    if img_size > 0 && total < img_size {
+        w.push("regions cover less than the image size")
+    }
+    w
+}
+
+/// dmsetup linear-table lines; a region before the partition start is an
+/// error, not a huge underflowed offset. Returns ""-prefixed error line
+/// convention: first element starting with "!" means failure.
+pub fn dmsetup_lines(loc: Location, part_dev: str, part_start: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let ratio = loc.image_sector_size / loc.disk_sector_size
+    for r in loc.regions {
+        if r.disk_start < part_start {
+            let msg = "!region disk sector is before partition start"
+            return [msg]
+        }
+        let line = num_str(r.start * ratio)
+        line.push(" ")
+        line.push(num_str(r.count * ratio))
+        line.push(" linear ")
+        line.push(part_dev)
+        line.push(" ")
+        line.push(num_str(r.disk_start - part_start))
+        lines.push(line)
+    }
+    lines
+}
+
+// ---------- system access ----------
+
+fn join_path(a: str, b: str) -> str {
+    if a.ends_with("/") { return "$a$b" }
+    "$a/$b"
+}
+
+/// Read a regular file with a hard size cap. Refusing non-regular files
+/// matters: Fs.read on e.g. /dev/zero would never reach EOF, and an
+/// unbounded dump could exhaust memory. ACPI/EFI sysfs files and dump
+/// files are regular files well under the cap.
+fn read_file_opt(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return []
+    }
+    if st.kind != std.sys.FileKind.File { return [] }
+    if st.len > 67108864 { return [] }
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return []
+    }
+    if data.len() > 67108864 { return [] }
+    data
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    let v = try { std.num.parse_u64(s.trim())? } catch {
+        std.Malformed {} => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(v)
+}
+
+fn is_possible_disk(name: str) -> bool {
+    if name.starts_with(".") { return false }
+    if name.starts_with("ram") { return false }
+    if name.starts_with("loop") { return false }
+    if name.starts_with("dm-") { return false }
+    if name.starts_with("sr") { return false }
+    if name.starts_with("zram") { return false }
+    true
+}
+
+
+fn small_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == std.sys.FileKind.File && st.len >= 512 && st.len <= 1048576
+}
+
+pub struct DiskResult { ok: bool, error: str, disk: str }
+
+fn find_disk(sys_root: str, dev_root: str, p: Param, verbose: bool)
+    -> DiskResult needs { std.sys.Fs, std.sys.Stdio }
+{
+    let block_dir = join_path(sys_root, "block")
+    let entries = try { std.sys.Fs.list(block_dir)? } catch {
+        std.sys.IoError { .. } => return DiskResult {
+            ok: false, error: "cannot list block devices", disk: "",
+        }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if is_possible_disk(e.name) { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let by_identity: Vec<str> = []
+    let by_size: Vec<str> = []
+    for name in names {
+        let size_text = try {
+            std.sys.Fs.read_text(join_path(join_path(block_dir, name), "size"))?
+        } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed {} => "",
+        }
+        let sectors = parse_u64_opt(size_text) ?? 0
+        // Guard the *512 against overflow from a crafted sysfs value.
+        let size = if sectors > 36028797018963967 { 0 } else { sectors * 512 }
+        if verbose {
+            let msg = "verbose: candidate "
+            msg.push(name)
+            msg.push(" size=")
+            msg.push(num_str(size))
+            std.sys.Stdio.eprintln(msg)
+        }
+        // Identity (guid at 0x180, signature at 0x1b8) can only be read
+        // when the device node is a small regular file (test fixtures):
+        // Blood stdlib has no seek, and reading a whole real disk into
+        // memory is never acceptable. On real systems we match by size
+        // and refuse ambiguity; --disk overrides.
+        let dev_path = join_path(dev_root, name)
+        if small_regular_file(dev_path) {
+            let head = read_file_opt(dev_path)
+            if head.len() >= 512 {
+                let guid_ok = true
+                let i: u64 = 0
+                loop {
+                    if i >= 16 { break }
+                    if head[384 + i] != p.disk_guid[i] { guid_ok = false }
+                    i += 1
+                }
+                let sig_ok = true
+                let j: u64 = 0
+                loop {
+                    if j >= 4 { break }
+                    if head[440 + j] != p.disk_signature[j] { sig_ok = false }
+                    j += 1
+                }
+                if guid_ok && sig_ok {
+                    by_identity.push(name.clone())
+                    continue
+                }
+            }
+        }
+        if p.disk_size > 0 && size == p.disk_size {
+            by_size.push(name.clone())
+        }
+    }
+    let found = if by_identity.len() > 0 { by_identity } else { by_size }
+    if found.len() == 1 {
+        return DiskResult { ok: true, error: "", disk: found[0].clone() }
+    }
+    if found.len() == 0 {
+        return DiskResult { ok: false, error: "no Ventoy disk found", disk: "" }
+    }
+    let msg = "more than one disk matches, indistinguishable:"
+    for n in found {
+        msg.push(" ")
+        msg.push(n)
+    }
+    DiskResult { ok: false, error: msg, disk: "" }
+}
+
+fn partition_start(sys_root: str, part: str) -> Option<u64>
+    needs { std.sys.Fs }
+{
+    let path = join_path(join_path(sys_root, "class/block"), join_path(part, "start"))
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed {} => return .None,
+    }
+    parse_u64_opt(text)
+}
+
+// ---------- CLI ----------
+
+fn help_text() -> str {
+    "Usage: vtoydump-blood [ -lL ] [ -v ] [options]\n  none   Only print ventoy runtime data\n  -l     Print ventoy runtime data and image location table\n  -L     Only print image location table (used to generate dmsetup table)\n  -c     Check whether ventoy runtime data exist (exit 0/1)\n  -v     Verbose, print additional debug info to stderr\n  -h, --help     Print this help info\n      --version  Print version\n      --json     Machine-readable JSON output (new)\n      --from-file FILE      Read runtime data from a dump: ACPI VTOY\n                            table, EFI variable, raw block, memory dump\n      --location-file FILE  Read image-location block from FILE (new)\n      --disk NAME           Use this disk (sda or /dev/sda), skip search\n      --sys-root DIR        sysfs root (default /sys; containers/tests)\n      --dev-root DIR        dev root (default /dev; containers/tests)\nExit codes: 0 ok, 1 runtime data not found, 2 usage error,\n            3 disk not found/ambiguous, 4 image location unavailable\nNote: Blood 0.0.26 stdlib has no seek/pread, so legacy-BIOS /dev/mem\nscan and exFAT partition walk are Rust-edition only; ACPI/EFI systems\nare fully supported here.\n"
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let format: u64 = 0
+    let check = false
+    let verbose = false
+    let json = false
+    let from_file = ""
+    let location_file = ""
+    let disk_override = ""
+    let sys_root = "/sys"
+    let dev_root = "/dev"
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            let _ = try { std.sys.Stdio.write_out(help_text())? } catch {
+                std.sys.IoError { .. } => ()
+            }
+            return 0
+        } else if a == "--version" {
+            let _ = try {
+                std.sys.Stdio.write_out("vtoydump-blood 0.1.0 (clean-room Blood rewrite of ventoy/vtoydump, GPL-3.0-or-later)\n")?
+            } catch { std.sys.IoError { .. } => () }
+            return 0
+        } else if a == "--json" {
+            json = true
+        } else if a == "--from-file" || a == "--location-file" || a == "--disk"
+            || a == "--sys-root" || a == "--dev-root" {
+            if i + 1 >= args.len() {
+                let msg = "error: "
+                msg.push(a)
+                msg.push(" needs a value")
+                std.sys.Stdio.eprintln(msg)
+                return 2
+            }
+            i += 1
+            let v = args[i]
+            if a == "--from-file" { from_file = v.clone() }
+            else if a == "--location-file" { location_file = v.clone() }
+            else if a == "--disk" { disk_override = v.clone() }
+            else if a == "--sys-root" { sys_root = v.clone() }
+            else { dev_root = v.clone() }
+        } else if a.starts_with("--from-file=") {
+            from_file = a[12..a.len()].clone()
+        } else if a.starts_with("--location-file=") {
+            location_file = a[16..a.len()].clone()
+        } else if a.starts_with("--disk=") {
+            disk_override = a[7..a.len()].clone()
+        } else if a.starts_with("--sys-root=") {
+            sys_root = a[11..a.len()].clone()
+        } else if a.starts_with("--dev-root=") {
+            dev_root = a[11..a.len()].clone()
+        } else if a.starts_with("-") && a.len() > 1 && !a.starts_with("--") {
+            let k: u64 = 1
+            loop {
+                if k >= a.len() { break }
+                let c = a.byte(k)
+                if c == 108 { format = 1 }        // l
+                else if c == 76 { format = 2 }    // L
+                else if c == 99 { check = true }  // c
+                else if c == 118 { verbose = true } // v
+                else if c == 104 {                // h
+                    let _ = try { std.sys.Stdio.write_out(help_text())? } catch {
+                        std.sys.IoError { .. } => ()
+                    }
+                    return 0
+                } else {
+                    std.sys.Stdio.eprintln("error: unknown option (try --help)")
+                    return 2
+                }
+                k += 1
+            }
+        } else {
+            let msg = "error: unknown argument "
+            msg.push(sanitize(a))
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        }
+        i += 1
+    }
+
+    // acquire runtime data
+    let found = bad_param("ventoy runtime data not found")
+    let source = ""
+    if !from_file.is_empty() {
+        let buf = read_file_opt(from_file)
+        if buf.is_empty() {
+            std.sys.Stdio.eprintln("error: cannot read --from-file")
+            return 1
+        }
+        found = param_from_dump(buf)
+        source = "file:"
+        source.push(found.kind)
+    } else {
+        let acpi_path = join_path(sys_root, "firmware/acpi/tables/VTOY")
+        let acpi_buf = read_file_opt(acpi_path)
+        if acpi_buf.len() > 0 {
+            let r = param_from_dump(acpi_buf)
+            if r.ok {
+                found = r
+                source = "acpi"
+            } else if verbose {
+                std.sys.Stdio.eprintln("verbose: ACPI VTOY table unusable")
+            }
+        }
+        if !found.ok {
+            let var_name = "VentoyOsParam-77772020-2e77-6576-6e74-6f792e6e6574"
+            let paths: Vec<str> = [
+                join_path(sys_root, join_path("firmware/efi/efivars", var_name)),
+                join_path(sys_root, join_path(join_path("firmware/efi/vars", var_name), "data")),
+            ]
+            for path in paths {
+                let buf = read_file_opt(path)
+                if buf.len() > 0 {
+                    let r = param_from_dump(buf)
+                    if r.ok {
+                        found = r
+                        source = "efivar"
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !found.ok {
+        std.sys.Stdio.eprintln(found.error)
+        return 1
+    }
+    if check {
+        if verbose {
+            let msg = "verbose: runtime data present via "
+            msg.push(source)
+            std.sys.Stdio.eprintln(msg)
+        }
+        return 0
+    }
+    let p = found.param
+    let warnings = param_warnings(p)
+
+    // disk
+    let disk = ""
+    if !disk_override.is_empty() {
+        disk = disk_override.clone()
+        if disk.starts_with("/dev/") {
+            disk = disk[5..disk.len()].clone()
+        }
+    } else {
+        let dr = find_disk(sys_root, dev_root, p, verbose)
+        if !dr.ok {
+            std.sys.Stdio.eprintln(dr.error)
+            return 3
+        }
+        disk = dr.disk
+    }
+
+    // location
+    let loc = Location {
+        ok: false, error: "", image_sector_size: 0, disk_sector_size: 0,
+        regions: [], source: "",
+    }
+    let dm: Vec<str> = []
+    if format >= 1 {
+        if !location_file.is_empty() {
+            loc = parse_location(read_file_opt(location_file), "file")
+        } else if found.bundled.len() > 0 {
+            loc = parse_location(found.bundled, "acpi")
+        } else if from_file.is_empty() {
+            let acpi_path = join_path(sys_root, "firmware/acpi/tables/VTOY")
+            let buf = read_file_opt(acpi_path)
+            if buf.len() > 0 {
+                let r = param_from_dump(buf)
+                if r.ok && r.bundled.len() > 0 {
+                    loc = parse_location(r.bundled, "acpi")
+                }
+            }
+        }
+        if !loc.ok {
+            let msg = "failed to find image location"
+            if !loc.error.is_empty() {
+                msg.push(" (")
+                msg.push(loc.error)
+                msg.push(")")
+            }
+            msg.push("; Blood edition needs ACPI-bundled location or --location-file (see --help)")
+            std.sys.Stdio.eprintln(msg)
+            return 4
+        }
+        let expect_start: u64 = 0
+        let covered: u64 = 0
+        for r in loc.regions {
+            if r.count == 0 { warnings.push("a region has zero length") }
+            if r.start != expect_start {
+                warnings.push("regions have a gap or overlap in image sectors")
+            }
+            expect_start = r.start + r.count
+            covered += r.count * loc.image_sector_size
+        }
+        if p.img_size > 0 && covered < p.img_size {
+            warnings.push("regions cover less than the image size")
+        }
+        let part = partition_name(disk, p.part_id)
+        let part_start = partition_start(sys_root, part) ?? 2048
+        let part_dev = "/dev/"
+        part_dev.push(part)
+        dm = dmsetup_lines(loc, part_dev, part_start)
+        if dm.len() > 0 && dm[0].starts_with("!") {
+            std.sys.Stdio.eprintln(dm[0][1..dm[0].len()])
+            return 4
+        }
+    }
+
+    if verbose {
+        let msg = "verbose: source="
+        msg.push(source)
+        msg.push(" disk=/dev/")
+        msg.push(disk)
+        std.sys.Stdio.eprintln(msg)
+        for w in warnings {
+            let wm = "warning: "
+            wm.push(w)
+            std.sys.Stdio.eprintln(wm)
+        }
+    }
+
+    let out = ""
+    if json {
+        out.push("{\n  \"tool\": \"vtoydump-blood\", \"version\": \"0.1.0\",\n")
+        out.push("  \"source\": \"")
+        out.push(json_escape(source))
+        out.push("\",\n  \"disk\": \"/dev/")
+        out.push(json_escape(disk))
+        out.push("\",\n  \"disk_size\": ")
+        out.push(num_str(p.disk_size))
+        out.push(",\n  \"disk_guid\": \"")
+        out.push(hex_bytes(p.disk_guid))
+        out.push("\",\n  \"disk_signature\": \"")
+        out.push(hex_bytes(p.disk_signature))
+        out.push("\",\n  \"partition\": ")
+        out.push(num_str(p.part_id))
+        out.push(",\n  \"filesystem\": \"")
+        out.push(fs_name(p.part_type))
+        out.push("\",\n  \"image_size\": ")
+        out.push(num_str(p.img_size))
+        out.push(",\n  \"image_path\": \"")
+        out.push(json_escape(p.img_path))
+        out.push("\"")
+        if loc.ok {
+            out.push(",\n  \"location\": {\"source\": \"")
+            out.push(loc.source)
+            out.push("\", \"image_sector_size\": ")
+            out.push(num_str(loc.image_sector_size))
+            out.push(", \"disk_sector_size\": ")
+            out.push(num_str(loc.disk_sector_size))
+            out.push(", \"partition_relative\": false, \"regions\": [")
+            let first = true
+            for r in loc.regions {
+                if !first { out.push(", ") }
+                first = false
+                out.push("{\"image_start_sector\": ")
+                out.push(num_str(r.start))
+                out.push(", \"image_sector_count\": ")
+                out.push(num_str(r.count))
+                out.push(", \"disk_start_sector\": ")
+                out.push(num_str(r.disk_start))
+                out.push("}")
+            }
+            out.push("]}")
+        }
+        if dm.len() > 0 {
+            out.push(",\n  \"dmsetup\": [")
+            let first = true
+            for line in dm {
+                if !first { out.push(", ") }
+                first = false
+                out.push("\"")
+                out.push(json_escape(line))
+                out.push("\"")
+            }
+            out.push("]")
+        }
+        out.push(",\n  \"warnings\": [")
+        let first = true
+        for w in warnings {
+            if !first { out.push(", ") }
+            first = false
+            out.push("\"")
+            out.push(json_escape(w))
+            out.push("\"")
+        }
+        out.push("]\n}\n")
+    } else {
+        if format <= 1 {
+            out.push("=== ventoy runtime data ===\ndisk name : /dev/")
+            out.push(disk)
+            out.push("\ndisk size : ")
+            out.push(num_str(p.disk_size))
+            out.push("\ndisk part : ")
+            out.push(num_str(p.part_id))
+            out.push("\nfilesystem: ")
+            out.push(fs_name(p.part_type))
+            out.push("\nimage size: ")
+            out.push(num_str(p.img_size))
+            out.push("\nimage path: ")
+            out.push(sanitize(p.img_path))
+            out.push("\n")
+        }
+        if format >= 1 {
+            if format == 1 { out.push("=== ventoy image location ===\n") }
+            for line in dm {
+                out.push(line)
+                out.push("\n")
+            }
+        }
+    }
+    let _ = try { std.sys.Stdio.write_out(out)? } catch {
+        std.sys.IoError { .. } => ()
+    }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let raw = std.os.args()
+        // Drop a leading program name when present (our CLI has no
+        // positional arguments, so a non-flag first arg is the prog).
+        let args = raw.clone()
+        if raw.len() > 0 && !raw[0].starts_with("-") {
+            args = raw.slice(1, raw.len())
+        }
+        run(args)
+    }
+}
+
+// ---------- tests ----------
+
+fn make_param_bytes() -> Vec<u8> {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    loop {
+        if i >= 512 { break }
+        b.push(0)
+        i += 1
+    }
+    let k: u64 = 0
+    loop {
+        if k >= 16 { break }
+        b[k] = guid_byte(k)
+        b[17 + k] = 17
+        k += 1
+    }
+    // disk size 32000000000, part 1, type 0, img size 4194304,
+    // loc addr 0x100000, loc len 60, signature AA BB CC DD
+    b[33] = 0
+    // encode little-endian by hand
+    let vals: Vec<u64> = [32000000000, 4194304, 1048576]
+    let offs: Vec<u64> = [33, 429, 437]
+    let vi: u64 = 0
+    loop {
+        if vi >= 3 { break }
+        let v = vals[vi]
+        let j: u64 = 0
+        loop {
+            if j >= 8 { break }
+            b[offs[vi] + j] = (v % 256).to_u8()
+            v = v / 256
+            j += 1
+        }
+        vi += 1
+    }
+    b[41] = 1
+    b[445] = 60
+    let path = "/ubuntu-24.04.iso"
+    let pi: u64 = 0
+    loop {
+        if pi >= path.len() { break }
+        b[45 + pi] = path.byte(pi)
+        pi += 1
+    }
+    b[481] = 170
+    b[482] = 187
+    b[483] = 204
+    b[484] = 221
+    let sum: u64 = 0
+    let si: u64 = 0
+    loop {
+        if si >= 512 { break }
+        sum += b[si].to_u64()
+        si += 1
+    }
+    b[16] = ((256 - sum % 256) % 256).to_u8()
+    b
+}
+
+fn make_location_bytes() -> Vec<u8> {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    loop {
+        if i >= 16 { break }
+        b.push(guid_byte(i))
+        i += 1
+    }
+    // 2048, 512, count 2
+    b.push(0)
+    b.push(8)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(2)
+    b.push(0)
+    b.push(0)
+    b.push(2)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    // region0 count 1024 start 0 disk 100000
+    b.push(0)
+    b.push(4)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(160)
+    b.push(134)
+    b.push(1)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    // region1 count 1024 start 1024 disk 200000
+    b.push(0)
+    b.push(4)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(4)
+    b.push(0)
+    b.push(0)
+    b.push(64)
+    b.push(13)
+    b.push(3)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b
+}
+
+test "param roundtrip" {
+    let r = parse_param_at(make_param_bytes(), 0)
+    assert r.ok
+    assert r.param.disk_size == 32000000000
+    assert r.param.part_id == 1
+    assert r.param.img_path == "/ubuntu-24.04.iso"
+    assert r.param.img_size == 4194304
+    assert r.param.loc_len == 60
+}
+
+test "param rejects bad guid and checksum" {
+    let b = make_param_bytes()
+    b[0] = 99
+    assert !parse_param_at(b, 0).ok
+    let c = make_param_bytes()
+    c[100] = 7
+    assert !parse_param_at(c, 0).ok
+    assert !parse_param_at([0, 0, 0], 0).ok
+}
+
+test "dump formats" {
+    let raw = make_param_bytes()
+    assert param_from_dump(raw).kind == "raw"
+    let efi: Vec<u8> = [7, 0, 0, 0]
+    for x in raw { efi.push(x) }
+    assert param_from_dump(efi).kind == "efivar"
+    let acpi: Vec<u8> = [86, 84, 79, 89]
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        acpi.push(0)
+        i += 1
+    }
+    for x in raw { acpi.push(x) }
+    for x in make_location_bytes() { acpi.push(x) }
+    let r = param_from_dump(acpi)
+    assert r.kind == "acpi"
+    assert r.bundled.len() == 60
+}
+
+test "location validation and dmsetup" {
+    let loc = parse_location(make_location_bytes(), "test")
+    assert loc.ok
+    assert loc.regions.len() == 2
+    let lines = dmsetup_lines(loc, "/dev/sda1", 2048)
+    assert lines[0] == "0 4096 linear /dev/sda1 97952"
+    assert lines[1] == "4096 4096 linear /dev/sda1 197952"
+    let bad = dmsetup_lines(loc, "/dev/sda1", 300000)
+    assert bad[0].starts_with("!")
+    // truncated
+    let t = slice_bytes(make_location_bytes(), 0, 30)
+    assert !parse_location(t, "test").ok
+    // zero disk sector size
+    let z = make_location_bytes()
+    z[20] = 0
+    z[21] = 0
+    assert !parse_location(z, "test").ok
+}
+
+test "partition naming sanitize json" {
+    assert partition_name("sda", 1) == "sda1"
+    assert partition_name("nvme0n1", 2) == "nvme0n1p2"
+    assert partition_name("mmcblk0", 1) == "mmcblk0p1"
+    assert partition_name("loop0", 1) == "loop0p1"
+    assert sanitize("a\nb") == "a\\u{A}b"
+    assert json_escape("a\"b") == "a\\\"b"
+    assert fs_name(0) == "exfat"
+    assert fs_name(99) == "unknown(99)"
+}
